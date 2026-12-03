@@ -29,7 +29,7 @@ BUILD_NAME = "Dom6ArenaBuild"
 #   Dom6ArenaBuild.exe  console build (the GUI launches it for battle reports)
 # Keeping the build in a console subsystem is required because the arena build
 # asks the battle-report questions on stdin.
-TARGETS = [(NAME, False)]
+TARGETS = [(NAME, False), (BUILD_NAME, True)]
 
 # Map folders under resources/maps that are NOT bundled into the exe.  They
 # stay usable from %APPDATA%/Dominions6/maps (the GUI dropdown lists them);
