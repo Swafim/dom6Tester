@@ -6,8 +6,8 @@ command in a console of its own (the build asks about battle reports on
 stdin, so it needs a real console).
 
 Every field is labelled with the ``_<key>说明`` text of the config, so the
-GUI and the JSON stay in sync.  ``save`` gets a folder picker that lists
-``savedgames``; the chosen folder name is what the tool copies.
+GUI and the JSON stay in sync.  The save picker keeps a folder name for
+direct children of ``savedgames`` and a full path for external folders.
 
 The default flow is two independent battle columns.  Each column picks its
 own save, province, optional ``.trn``, battle report, side and before/after
@@ -83,7 +83,7 @@ HIDDEN_SOURCE_KEYS = {
 # Identical hints on both columns; only the right "1. 存档" label adds
 # "（留空 = 同左）".
 SIDE_HINTS = {
-    'save': '这一栏从哪个存档读取战斗；选择后会检索该存档的 .trn。',
+    'save': '填写存档名或完整文件夹路径。选择后会检索该存档的 .trn。',
     'battle_trn': '从该栏存档的 .trn 列表中选择；默认用 lastnation '
                   '或唯一的 .trn。',
     'battle_province': '这一栏的战报所在省份编号。',
@@ -99,6 +99,8 @@ SIDE_HINTS = {
 
 def _kind(key: str, value) -> str:
     """Which widget a config value needs."""
+    if key == 'mods':
+        return 'json'
     if isinstance(value, bool):
         return 'bool'
     if isinstance(value, int):
@@ -264,8 +266,10 @@ class ArenaGui:
                   justify='left', foreground='#666').pack(anchor='w')
         row = ttk.Frame(box)
         row.pack(fill='x', pady=(2, 0))
-        save_var = tk.StringVar(
-            value=str(self.raw.get(save_section, {}).get(save_field, '')))
+        source = self.raw.get(save_section) or {}
+        path = (source.get('path') or '').strip()
+        save_var = tk.StringVar(value=str(Path(path).resolve()) if path
+                                else source.get(save_field, ''))
         self.vars[(save_section, save_field)] = save_var
         save_entry = ttk.Entry(row, textvariable=save_var)
         save_entry.pack(side='left', fill='x', expand=True)
@@ -280,8 +284,7 @@ class ArenaGui:
 
         ttk.Button(row, text='选择文件夹...', command=pick_save).pack(
             side='left', padx=(6, 0))
-        self.fields.append(
-            (save_section, save_field, lambda v=save_var: v.get()))
+        # _collect writes save and path together from this single field.
         self.rendered.add((save_section, save_field))
 
         box = ttk.Frame(parent)
@@ -424,25 +427,25 @@ class ArenaGui:
         var = self.vars.get((section, key))
         return var.get().strip() if var is not None else str(default)
 
+    def _save_source(self, section: str) -> dict:
+        """Translate the visible selection for both preview and build."""
+        value = self._value(section, 'save')
+        if not Path(value).is_absolute():
+            return {'save': value, 'path': ''}
+        original = self.raw.get(section) or {}
+        path = (original.get('path') or '').strip()
+        name = Path(value).name
+        if path and Path(path).resolve() == Path(value):
+            name = original.get('save') or name
+        return {'save': name, 'path': value}
+
     def _save_dir_for(self, section: str) -> Path:
-        save_section = 'arena' if section == 'player' else 'enemy'
-
-        def raw_path(section_name: str) -> str:
-            return str((self.raw.get(section_name) or {}).get('path')
-                       or '').strip()
-
-        path = (self._value(save_section, 'path')
-                or raw_path(save_section))
-        if not path and section == 'enemy':
-            path = self._value('arena', 'path') or raw_path('arena')
-        if path:
-            return Path(path)
-        save = self._value(save_section, 'save')
-        if not save and section == 'enemy':
-            save = self._value('arena', 'save')
-        if not save:
+        source = self._save_source('enemy' if section == 'enemy' else 'arena')
+        if section == 'enemy' and not source['save'] and not source['path']:
+            source = self._save_source('arena')
+        if not source['save'] and not source['path']:
             raise ValueError('请先选择存档')
-        return config.saved_games_dir() / save
+        return arena_build._source_dir(source)
 
     def _trn_names(self, section: str) -> list[str]:
         """The .trn files in this column's save folder."""
@@ -482,13 +485,15 @@ class ArenaGui:
             chosen = (self._default_trn_name(section, save_dir, names)
                       if save_dir is not None else '')
             state['trn_var'].set(chosen)
-        if read and state['trn_var'].get():
+        if read:
             try:
                 province = int(state['province_var'].get() or 0)
             except ValueError:
                 province = 0
             if province > 0:
                 self._read_battles(section)
+            if section == 'player' and not self._value('enemy', 'save'):
+                self._refresh_trn_list('enemy')
 
     def _read_battles(self, section: str) -> None:
         state = self.battle_state.get(section)
@@ -812,7 +817,8 @@ class ArenaGui:
         chosen = filedialog.askdirectory(initialdir=str(initial),
                                          title='选择要拷贝的存档文件夹')
         if chosen:
-            var.set(Path(chosen).name)
+            folder = Path(chosen)
+            var.set(folder.name if folder.parent == start else str(folder))
 
     def _pick_trn(self, var: tk.StringVar) -> None:
         """Pick a .trn when the nation has no turn file of its own.
@@ -854,7 +860,12 @@ class ArenaGui:
                 cfg.setdefault(section, {})[key] = value
         # Two independent battle selections: each column supplies one nation.
         arena = cfg.setdefault('arena', {})
-        cfg.setdefault('enemy', {})
+        arena.update(self._save_source('arena'))
+        enemy = cfg.setdefault('enemy', {})
+        right_source = self._save_source('enemy')
+        enemy.update(right_source)
+        # A previous build's derived turn must not override a cleared source.
+        enemy['trn'] = ''
         if not (arena.get('save') or '').strip() \
                 and not (arena.get('path') or '').strip():
             raise ValueError('左栏请先选择存档')
@@ -865,6 +876,9 @@ class ArenaGui:
                 raise ValueError(f'{label}：请先读取战报并选择一场')
         if not arena_build._apply_side_battles(cfg):
             raise ValueError('左右两栏都要填写省份编号并选择战报')
+        # The builder expands "same as left" for this run. Keep the user's
+        # blank selection so the right column still follows future changes.
+        enemy.update(right_source)
         return cfg
 
     def _apply_shared_defaults(self, cfg: dict) -> None:
@@ -940,14 +954,17 @@ class ArenaGui:
             if sys.platform == 'win32':
                 # cmd /k keeps the console (and any traceback) on screen after
                 # the build ends, so a failure is never silent.
-                cmd = ['cmd', '/k', *cmd]
+                # /s strips the outer pair. Keep the inner quotes around
+                # both paths when the executable and config contain spaces.
+                command = ' '.join(f'"{arg}"' for arg in cmd)
+                cmd = f'cmd /d /s /k "{command}"'
                 kwargs['creationflags'] = subprocess.CREATE_NEW_CONSOLE
             subprocess.Popen(cmd, **kwargs)
         except Exception as exc:                       # surfaced, never silent
             messagebox.showerror('无法启动', str(exc), parent=self.root)
             self.status.set('启动失败，见弹窗。')
             return
-        self.status.set('已启动 Dom6ArenaBuild.exe：战报选择等互动在新的控制台窗口里完成。')
+        self.status.set('已启动测试存档创建程序. 请在控制台中选择战报并查看进度.')
 
 
 def _console_python() -> str:
@@ -1012,9 +1029,10 @@ def _json_value(widget: tk.Text, key: str, empty) -> object:
     if not text:
         return empty
     try:
-        return json.loads(text)
+        value = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f'不是合法 JSON：{exc}') from None
+    return arena_build._mod_list(value) if key == 'mods' else value
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -2124,7 +2124,7 @@ def _save_mod_names(raw: bytes,
     return names, unknown
 
 
-def _source_mods(save: str) -> list[str]:
+def _source_mods(save_dir: Path) -> list[str]:
     """``-M`` entries the source save was hosted with, in load order.
 
     Read from the save's own .trn files, so a source that uses workshop or
@@ -2133,7 +2133,6 @@ def _source_mods(save: str) -> list[str]:
     runs, loading both is a 9001/9002 clash) and every one-age mod (the arena
     always loads the shipped ``OneAge_EAMALA`` instead, see ``_resolve_mods``).
     """
-    save_dir = config.saved_games_dir() / save
     index = _installed_mods()
     entries: list[str] = []
     unknown: list[str] = []
@@ -2148,7 +2147,7 @@ def _source_mods(save: str) -> list[str]:
                 entries.append(entry)
     if unknown:
         raise ValueError(
-            f'the save "{save}" was hosted with {", ".join(unknown)}, which is '
+            f'the save "{save_dir}" was hosted with {", ".join(unknown)}, which is '
             f'not installed; subscribe to it or list "mods" explicitly')
     return [e for e in entries if not _arena_managed_mod(e)]
 
@@ -2171,7 +2170,14 @@ def _one_age_entry(index: dict[str, list[Path]] | None = None) -> str:
     return _mod_entry(_ONE_AGE_NAME, paths) if paths else _ONE_AGE_NAME
 
 
-def _resolve_mods(cfg: dict, save: str) -> list[str]:
+def _mod_list(value) -> list[str]:
+    if not isinstance(value, list) or not all(
+            isinstance(mod, str) and mod.strip() for mod in value):
+        raise ValueError('mods must be a JSON list of mod file names')
+    return value
+
+
+def _resolve_mods(cfg: dict, save_dir: Path) -> list[str]:
     """The ``-M`` list for arena creation.
 
     The shipped one-age mod is always loaded (the arena map pins nation ids
@@ -2179,9 +2185,9 @@ def _resolve_mods(cfg: dict, save: str) -> list[str]:
     "same as the source save"; either way a one-age or debug mod that came
     from the save or the list is replaced instead of added to.
     """
-    mods = list(cfg.get('mods') or [])
+    mods = _mod_list(cfg.get('mods', []))
     if not mods:
-        mods = _source_mods(save)
+        mods = _source_mods(save_dir)
         print(f'mods from the source save: {mods}')
     chosen = Path(str(cfg.get('debug_mod') or DEBUG_MODS[0])).name
     if chosen not in DEBUG_MODS:
@@ -4043,12 +4049,13 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     if not _apply_side_battles(cfg):
         _apply_battle_selection(cfg)
     arena = cfg['arena']
+    save_dir = _source_dir(arena)
     # The test save is named after the save it copies from (``<save>Arena``)
     # unless ``arena.name`` overrides it.  The override is what makes two
     # matches from one source save possible: both keep the same source and
     # only the output name differs, so neither build overwrites the other.
     custom_name = (arena.get('name') or '').strip()
-    game = custom_name or f"{arena['save']}Arena"
+    game = custom_name or f"{arena.get('save') or save_dir.name}Arena"
     # Arena creation and hosting run the real engine, so the config can name
     # the install (``game_dir``, a Dominions 6 folder or the exe) instead of
     # requiring the DOM6_DIR environment variable.
@@ -4056,11 +4063,10 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     player_cfg = cfg.get('player') or cfg.get('source') or {}
     provinces = [int(p) for p in player_cfg['provinces']]
     enemy_cfg = cfg.get('enemy') or {}
-    mods = _resolve_mods(cfg, arena['save'])
+    mods = _resolve_mods(cfg, save_dir)
     global ITEM_MAX_ID
     ITEM_MAX_ID = _item_max_from_mods(mods)
 
-    save_dir = _source_dir(arena)
     # Cross-save build: the enemy army is read from a second save, the
     # player's from ``save_dir``.  No value keeps the single-save behaviour.
     enemy_dir = _enemy_source_dir(enemy_cfg)
@@ -4212,11 +4218,10 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # (master=-2 for commanders, rider bit, mount→rider uid links).  Plain
     # ints lose this information — every rider would flatten to a soldier.
     src_specs = _army_unitspecs(units_raw, src_units)
-    src_types = [s['type'] for s in src_specs]
     src_rec = _design_for(src_raw, source_nation)
     src_name = src_rec['god']
-    print(f'  pretender "{src_name}", {len(src_types)} units from provinces '
-          f'{provinces} (.trn {trn_path.name})')
+    print(f'  pretender "{src_name}", {len(src_specs)} current units '
+          f'before adding report and extra units (.trn {trn_path.name})')
     player_extra_specs = _custom_unit_specs(player_cfg.get('extra_units'))
     player_extra_start = len(src_specs)
     extra = [{'type': spec['id']} for spec in player_extra_specs]
@@ -5998,7 +6003,8 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         'source_nation': source_nation,
         'player_province': player_prov,
         'enemy_province': enemy_prov,
-        'player_composition': src_types,
+        # Use the final specs supplied to _write_nation_army on both sides.
+        'player_composition': [s['type'] for s in src_specs],
         'enemy_composition': [s['type'] for s in enemy_specs],
         # Re-applies designs and personal spell scripts after a host.
         'patch_turn_files': _patch_turn_files,
@@ -6068,11 +6074,11 @@ def main(config_path: str | Path, attempts: int = 30) -> dict:
         ep = result['enemy_province']
         pgot = saveedit.province_composition(raw, pp)
         epgot = saveedit.province_composition(raw, ep)
-        print(f"player province {pp}: {len(pgot)} units "
-              f"(army {len(result['player_composition'])} + pretender)")
+        print(f"player province {pp}: {len(pgot)} units total "
+              f"(copied army excluding pretender: {len(result['player_composition'])})")
         print(f"  counts: {sorted(Counter(pgot).items())}")
-        print(f"enemy province {ep}: {len(epgot)} units "
-              f"(army {len(result['enemy_composition'])} + pretender)")
+        print(f"enemy province {ep}: {len(epgot)} units total "
+              f"(copied army excluding pretender: {len(result['enemy_composition'])})")
         print(f"  counts: {sorted(Counter(epgot).items())}")
 
         log, over = newgame.host_once(result['game'], timeout=180.0,
