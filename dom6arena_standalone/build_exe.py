@@ -1,11 +1,12 @@
-"""Build the standalone Windows exe: ``python build_exe.py``.
+"""Build the standalone Windows executables: ``python build_exe.py``.
 
-Produces ``dist/Dom6Arena.exe`` -- a single file that runs without Python
-installed.  It is a console build on purpose: the arena build asks about
-battle reports on stdin, and the config window passes that console on to the
-build it starts.
+Produces two single-file programs in ``dist/``:
 
-Assets are bundled read-only (``data``, ``resources``).  On first run the exe
+* ``Dom6Arena.exe`` -- windowed GUI, no console window on launch.
+* ``Dom6ArenaBuild.exe`` -- console build; the GUI launches it through
+  ``启动`` because the build asks about battle reports on stdin.
+
+Assets are bundled read-only (``data``, ``resources``).  On first run each exe
 copies ``arena_config.json``, the arena map and the shipped mods next to
 itself / into the Dominions 6 user folder, so the config stays a plain file
 the user can edit.
@@ -22,41 +23,100 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NAME = "Dom6Arena"
+BUILD_NAME = "Dom6ArenaBuild"
+# Two executables from one source tree:
+#   Dom6Arena.exe       windowed GUI (no console window when double-clicked)
+#   Dom6ArenaBuild.exe  console build (the GUI launches it for battle reports)
+# Keeping the build in a console subsystem is required because the arena build
+# asks the battle-report questions on stdin.
+TARGETS = [(NAME, False)]
 
-ARGS = [
-    str(ROOT / "dom6arena_exe.py"),
-    "--name", NAME,
-    "--onefile",
-    "--console",
-    "--noconfirm",
-    "--clean",
-    "--distpath", str(ROOT / "dist"),
-    "--workpath", str(ROOT / "build"),
-    "--specpath", str(ROOT / "build"),
-    "--add-data", f"{ROOT / 'data'};data",
-    "--add-data", f"{ROOT / 'resources'};resources",
-    "--add-data", f"{ROOT / 'arena_config.json'};.",
-    "--exclude-module", "pytest",
-]
+# Map folders under resources/maps that are NOT bundled into the exe.  They
+# stay usable from %APPDATA%/Dominions6/maps (the GUI dropdown lists them);
+# this keeps large texture maps out of the one-file exe.
+DEFAULT_EXCLUDED_MAPS = {'ArenaDom6'}
+EXCLUDED_MAPS: set[str] = set(DEFAULT_EXCLUDED_MAPS)
+
+
+def excluded_maps_from_args(argv: list[str]) -> set[str]:
+    maps = set(DEFAULT_EXCLUDED_MAPS)
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == '--exclude-map' and i + 1 < len(argv):
+            maps.add(argv[i + 1])
+            i += 2
+            continue
+        if arg.startswith('--exclude-map='):
+            maps.add(arg.split('=', 1)[1])
+        i += 1
+    return {name for name in maps if name}
+
+
+def resource_data_args() -> list[str]:
+    """``--add-data`` entries for resources, minus excluded map folders."""
+    resources = ROOT / "resources"
+    args: list[str] = []
+    if not resources.is_dir():
+        return args
+    for item in sorted(resources.iterdir()):
+        if item.is_dir() and item.name == "maps":
+            for map_dir in sorted(item.iterdir()):
+                if not map_dir.is_dir() or map_dir.name in EXCLUDED_MAPS:
+                    continue
+                args += ["--add-data",
+                         f"{map_dir};resources/maps/{map_dir.name}"]
+        elif item.is_dir():
+            args += ["--add-data", f"{item};resources/{item.name}"]
+        else:
+            args += ["--add-data", f"{item};resources"]
+    return args
+
+
+def pyinstaller_args(name: str, console: bool) -> list[str]:
+    return [
+        str(ROOT / "dom6arena_exe.py"),
+        "--name", name,
+        "--onefile",
+        "--console" if console else "--windowed",
+        "--noconfirm",
+        "--clean",
+        "--distpath", str(ROOT / "dist"),
+        "--workpath", str(ROOT / "build"),
+        "--specpath", str(ROOT / "build"),
+        "--add-data", f"{ROOT / 'data'};data",
+        *resource_data_args(),
+        "--add-data", f"{ROOT / 'arena_config.json'};.",
+        "--exclude-module", "pytest",
+    ]
 
 
 def main() -> int:
+    global EXCLUDED_MAPS
+    EXCLUDED_MAPS = excluded_maps_from_args(sys.argv[1:])
     deploy = "--deploy" in sys.argv[1:]
-    code = subprocess.call([sys.executable, "-m", "PyInstaller", *ARGS])
-    if code:
-        return code
-    exe = ROOT / "dist" / f"{NAME}.exe"
-    if not exe.is_file():
-        print(f"build finished but {exe} is missing", file=sys.stderr)
-        return 1
+    if EXCLUDED_MAPS:
+        print(f"not bundled (runtime maps only): "
+              f"{', '.join(sorted(EXCLUDED_MAPS))}")
+    for name, console in TARGETS:
+        code = subprocess.call(
+            [sys.executable, "-m", "PyInstaller",
+             *pyinstaller_args(name, console)])
+        if code:
+            return code
+        exe = ROOT / "dist" / f"{name}.exe"
+        if not exe.is_file():
+            print(f"build finished but {exe} is missing", file=sys.stderr)
+            return 1
+        print(f"built {exe} ({exe.stat().st_size // 1024} KB, "
+              f"{'console' if console else 'windowed'})")
     # The config lives next to the exe so it survives rebuilds and is edited
     # by hand or by the GUI; the copy inside the exe is only a template.
     config = ROOT / "dist" / "arena_config.json"
     write_config(config)
-    print(f"built {exe} ({exe.stat().st_size // 1024} KB)")
     print(f"config {config}")
     if deploy:
-        return deploy_beside_game(exe)
+        return deploy_beside_game()
     return 0
 
 
@@ -66,8 +126,8 @@ def game_folder() -> Path | None:
                  if (folder / "dominions6.exe").is_file()), None)
 
 
-def deploy_beside_game(exe: Path) -> int:
-    """Copy the exe and its config next to ``dominions6.exe``.
+def deploy_beside_game() -> int:
+    """Copy both exes and the config next to ``dominions6.exe``.
 
     Run from the game folder the config needs no ``game_dir`` at all: the exe
     is found by the program's own upward search starting at its own folder,
@@ -77,11 +137,12 @@ def deploy_beside_game(exe: Path) -> int:
     if game is None:
         print("--deploy: no dominions6.exe found above this folder", file=sys.stderr)
         return 1
-    target_exe = game / f"{NAME}.exe"
-    shutil.copyfile(exe, target_exe)
+    for name, _console in TARGETS:
+        target_exe = game / f"{name}.exe"
+        shutil.copyfile(ROOT / "dist" / f"{name}.exe", target_exe)
+        print(f"deployed {target_exe}")
     target_cfg = game / "arena_config.json"
     write_config(target_cfg, bare=True)
-    print(f"deployed {target_exe}")
     print(f"deployed {target_cfg} (no game_dir: auto-detected)")
     return 0
 
