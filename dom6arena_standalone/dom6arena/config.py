@@ -21,8 +21,39 @@ from pathlib import Path
 
 FROZEN = bool(getattr(sys, 'frozen', False))
 
+
+def exe_path() -> Path | None:
+    """Full path of the real executable, also inside a onefile child.
+
+    ``sys.executable`` can point into PyInstaller's ``_MEI...`` extraction
+    folder; ``GetModuleFileNameW`` always names the exe the user launched.
+    """
+    if not FROZEN:
+        return None
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetModuleFileNameW(
+                None, buf, len(buf))
+            if 0 < length < len(buf):
+                return Path(buf.value).resolve()
+        except Exception:
+            pass
+    try:
+        return Path(sys.executable).resolve()
+    except OSError:
+        return None
+
+
+def _exe_dir() -> Path | None:
+    path = exe_path()
+    return path.parent if path is not None else None
+
+
 BUNDLE_DIR = (Path(sys._MEIPASS) if FROZEN else Path(__file__).resolve().parent.parent)
-APP_DIR = (Path(sys.executable).resolve().parent if FROZEN else BUNDLE_DIR)
+APP_DIR = ((_exe_dir() or Path(sys.executable).resolve().parent)
+           if FROZEN else BUNDLE_DIR)
 
 # Kept under the old name: it is the read-only asset root in both modes.
 PROJECT_ROOT = BUNDLE_DIR
@@ -33,6 +64,48 @@ CONFIG_PATH = APP_DIR / "arena_config.json"
 RESOURCES_DIR = BUNDLE_DIR / "resources"
 
 EXE_NAME = "dominions6.exe"
+
+
+def sibling_exe(name: str) -> Path | None:
+    """A companion exe next to the running program.
+
+    One-file builds occasionally expose the temporary extraction folder in
+    ``sys.executable`` instead of the folder the user launched.  Try the
+    original command line (``sys.argv[0]``), ``sys.executable``, ``APP_DIR``
+    and the current directory so ``Dom6Arena.exe`` can always find its console
+    twin ``Dom6ArenaBuild.exe`` when both were copied together.
+    """
+    folders: list[Path] = []
+    exe_dir = _exe_dir()
+    if exe_dir is not None:
+        folders.append(exe_dir)
+    argv0 = getattr(sys, 'argv', [None])[0] if getattr(sys, 'argv', None) else None
+    if argv0:
+        try:
+            folders.append(Path(argv0).resolve().parent)
+        except OSError:
+            pass
+    if FROZEN:
+        try:
+            folders.append(Path(sys.executable).resolve().parent)
+        except OSError:
+            pass
+    folders.append(APP_DIR)
+    folders.append(Path.cwd())
+    seen: set[Path] = set()
+    for folder in folders:
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        if folder in seen:
+            continue
+        seen.add(folder)
+        path = folder / name
+        if path.is_file():
+            return path
+    return None
+
 
 _GAME_DIR: Path | None = None
 

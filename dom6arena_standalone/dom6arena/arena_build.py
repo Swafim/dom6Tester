@@ -1095,6 +1095,329 @@ def _source_dir(arena: dict) -> Path:
     return config.saved_games_dir() / name
 
 
+def _enemy_source_dir(enemy_cfg: dict) -> Path | None:
+    """The second save a cross-save build reads the enemy army from.
+
+    ``enemy.path`` names a save folder directly; ``enemy.save`` names a
+    folder in ``savedgames`` (the same two spellings as ``arena``).  A
+    missing/empty value keeps the single-save behaviour: both armies are
+    read from the player's own save.
+
+    ``enemy.trn`` alone also selects a save when the name has a folder part
+    (absolute, or relative to ``savedgames`` such as ``mario/late_pythium.trn``).
+    A bare file name needs ``enemy.save``/``enemy.path`` as well.
+    """
+    path = (enemy_cfg.get('path') or '').strip()
+    if path:
+        return Path(path)
+    name = (enemy_cfg.get('save') or '').strip()
+    if name:
+        return config.saved_games_dir() / name
+    trn = (enemy_cfg.get('trn') or '').strip()
+    if trn:
+        file = Path(trn)
+        if file.is_absolute():
+            return file.parent
+        if file.parent != Path('.'):
+            # A relative path with a folder part is read from ``savedgames``:
+            # "mario/late_pythium.trn" names the save without needing
+            # ``enemy.save`` as well.
+            return config.saved_games_dir() / file.parent
+    return None
+
+
+def _explicit_trn(side_cfg: dict, save_dir: Path) -> Path | None:
+    """The turn file ``trn`` names, resolved against ``save_dir``.
+
+    An AI nation has no turn file of its own: ``mario`` holds only
+    ``late_pythium.trn``, yet its battle report shows the R'lyeh army.
+    ``trn`` points at such a file; ``_player_trn`` would refuse it because the
+    folder has no file named after that nation.  A bare file name is looked
+    up inside the save folder, an absolute path is used as given, and a
+    relative path with a folder part is looked up inside ``savedgames``.
+    ``None`` when the key is empty.  Both ``player.trn`` and ``enemy.trn``
+    use this helper.
+    """
+    trn = (side_cfg.get('trn') or '').strip()
+    if not trn:
+        return None
+    path = Path(trn)
+    if path.is_absolute():
+        return path
+    if path.parent == Path('.'):
+        return save_dir / path
+    return config.saved_games_dir() / path
+
+
+def _battle_observer_trn(save_dir: Path, battle: dict) -> Path:
+    """The turn file whose battle reports are being replayed.
+
+    ``battle.trn`` names it explicitly.  Otherwise use the save's only .trn,
+    or the one belonging to ``lastnation`` when the save is a hotseat folder
+    with several turns.
+    """
+    explicit = _explicit_trn(battle, save_dir)
+    if explicit is not None:
+        if not explicit.is_file():
+            raise FileNotFoundError(f'battle.trn not found: {explicit}')
+        return explicit
+    trns = sorted(save_dir.glob('*.trn'))
+    if len(trns) == 1:
+        return trns[0]
+    stamp = save_dir / 'lastnation'
+    if stamp.exists() and stamp.stat().st_size >= 4:
+        nation_id = struct.unpack_from('<I', stamp.read_bytes())[0]
+        nation = gamedata.nations().get(nation_id)
+        if nation is not None:
+            path = save_dir / f'{nation.file_name_base}.trn'
+            if path.is_file():
+                return path
+    if not trns:
+        raise FileNotFoundError(
+            f'no .trn files in {save_dir}; set battle.trn to the observer '
+            f'turn file')
+    raise ValueError(
+        f'{save_dir.name} holds several .trn files '
+        f'({", ".join(p.name for p in trns)}); set battle.trn to the turn '
+        f'file whose battle report you want to replay')
+
+
+def _trn_ref(trn_path: Path, save_dir: Path) -> str:
+    """A .trn path as stored in the config: bare name inside the save."""
+    try:
+        return trn_path.resolve().relative_to(
+            save_dir.resolve()).as_posix()
+    except ValueError:
+        return str(trn_path.resolve())
+
+
+def _apply_battle_selection(cfg: dict) -> None:
+    """Turn ``battle`` into the player/enemy fields the build already knows.
+
+    One observer .trn holds both sides of a battle report, so a nation that
+    only appears inside another nation's report is extractable without its
+    own turn file.  The selected side becomes the left/player nation; the
+    other side becomes the right/enemy nation.  Both armies are then read
+    from the same report by the normal single-save code path.
+    """
+    battle = cfg.get('battle') or {}
+    try:
+        province = int(battle.get('province') or 0)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'battle.province must be an integer, got '
+            f'{battle.get("province")!r}') from None
+    if province <= 0:
+        return
+    arena = cfg.setdefault('arena', {})
+    if not (arena.get('save') or '').strip() \
+            and not (arena.get('path') or '').strip():
+        save = (battle.get('save') or '').strip()
+        if save:
+            arena['save'] = save
+    save_dir = _source_dir(arena)
+    if not (arena.get('save') or '').strip():
+        arena['save'] = save_dir.name
+    trn_path = _battle_observer_trn(save_dir, battle)
+    raw = trn_path.read_bytes()
+    reports = trn_parse.battle_reports(raw, province)
+    if not reports:
+        raise ValueError(
+            f'no battle report in province {province} of {trn_path.name}')
+    try:
+        index = int(battle.get('report') or 0)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'battle.report must be an integer, got '
+            f'{battle.get("report")!r}') from None
+    if not 0 <= index < len(reports):
+        labels = '; '.join(
+            f'{i}: {_nation_text(r["attacker"])} vs '
+            f'{_nation_text(r["defender"])}'
+            for i, r in enumerate(reports))
+        raise ValueError(
+            f'battle.report {index} is out of range for province {province} '
+            f'(0..{len(reports) - 1}); reports: {labels}')
+    rep = reports[index]
+    side = (battle.get('side') or 'attacker').strip().lower()
+    if side not in ('attacker', 'defender'):
+        raise ValueError(
+            f'battle.side must be "attacker" or "defender", got '
+            f'{battle.get("side")!r}')
+    other_side = 'defender' if side == 'attacker' else 'attacker'
+    chosen = rep[side]
+    opponent = rep[other_side]
+    timing = (battle.get('timing') or '').strip().lower() or 'before'
+    if timing not in ('before', 'after'):
+        raise ValueError(
+            f'battle.timing must be "before", "after" or empty, got '
+            f'{battle.get("timing")!r}')
+    arena['own_nation'] = chosen
+    arena['enemy_nation'] = opponent
+    player = cfg.setdefault('player', {})
+    enemy = cfg.setdefault('enemy', {})
+    player['trn'] = _trn_ref(trn_path, save_dir)
+    player['provinces'] = [province]
+    player['timing'] = timing
+    enemy['save'] = ''
+    enemy['path'] = ''
+    enemy['trn'] = ''
+    enemy['nation'] = opponent
+    enemy['provinces'] = [province]
+    enemy['timing'] = timing
+    player['_battle_report_picks'] = [{
+        'province': province,
+        'attacker': rep['attacker'],
+        'defender': rep['defender'],
+        # "both" is what gives the *other* side to the enemy army as well;
+        # a single-side pick would leave the opponent to the scout fallback.
+        'copy': 'both',
+        'own_side': side,
+        'other_side': other_side,
+        'seq': index,
+        'timing': {chosen: timing, opponent: timing},
+    }]
+    enemy.pop('_battle_report_picks', None)
+    print(
+        f"battle mode: {trn_path.name} province {province} report {index}: "
+        f"{_nation_text(rep['attacker'])} vs "
+        f"{_nation_text(rep['defender'])}; left={_nation_text(chosen)} "
+        f"({side}), right={_nation_text(opponent)}, {timing}")
+
+
+def _side_battle_config(section: dict) -> dict:
+    """Flat per-side battle keys -> the dict the resolver expects."""
+    return {
+        'trn': str(section.get('battle_trn') or '').strip(),
+        'province': section.get('battle_province') or 0,
+        'report': section.get('battle_report') or 0,
+        'side': str(section.get('battle_side') or 'attacker').strip().lower(),
+        'timing': str(section.get('battle_timing') or 'before').strip().lower(),
+    }
+
+
+def _resolve_side_battle(save_dir: Path, section: dict,
+                         label: str) -> dict | None:
+    """Resolve one column's battle selection without touching the config."""
+    battle = _side_battle_config(section)
+    try:
+        province = int(battle['province'])
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'{label}: battle_province 需要整数，当前是 '
+            f'{battle["province"]!r}') from None
+    if province <= 0:
+        return None
+    trn_path = _battle_observer_trn(save_dir, battle)
+    raw = trn_path.read_bytes()
+    reports = trn_parse.battle_reports(raw, province)
+    if not reports:
+        raise ValueError(
+            f'{label}: {trn_path.name} 的省份 {province} 没有战报')
+    try:
+        index = int(battle['report'])
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'{label}: battle_report 需要整数，当前是 '
+            f'{battle["report"]!r}') from None
+    if not 0 <= index < len(reports):
+        labels = '; '.join(
+            f'{i}: {_nation_text(r["attacker"])} vs '
+            f'{_nation_text(r["defender"])}'
+            for i, r in enumerate(reports))
+        raise ValueError(
+            f'{label}: battle_report {index} 越界（0..{len(reports) - 1}）；'
+            f'可选：{labels}')
+    rep = reports[index]
+    side = battle['side']
+    if side not in ('attacker', 'defender'):
+        raise ValueError(
+            f'{label}: battle_side 必须是 attacker/defender，当前是 '
+            f'{section.get("battle_side")!r}')
+    other_side = 'defender' if side == 'attacker' else 'attacker'
+    chosen = rep[side]
+    opponent = rep[other_side]
+    timing = battle['timing'] or 'before'
+    if timing not in ('before', 'after'):
+        raise ValueError(
+            f'{label}: battle_timing 必须是 before/after，当前是 '
+            f'{section.get("battle_timing")!r}')
+    return {
+        'province': province,
+        'index': index,
+        'rep': rep,
+        'side': side,
+        'chosen': chosen,
+        'opponent': opponent,
+        'timing': timing,
+        'trn_path': trn_path,
+        'trn_ref': _trn_ref(trn_path, save_dir),
+        'pick': {
+            'province': province,
+            'attacker': rep['attacker'],
+            'defender': rep['defender'],
+            'copy': side,
+            'seq': index,
+            'timing': {chosen: timing},
+        },
+    }
+
+
+def _apply_side_battles(cfg: dict) -> bool:
+    """Resolve the independent left/right battle selections.
+
+    Each column names its own save/province/report/side.  The two chosen
+    nations become the two arena players, even when they come from different
+    observer .trn files.  Returns False when neither column has a province,
+    so the legacy shared ``battle`` block can still be used.
+    """
+    arena = cfg.setdefault('arena', {})
+    player = cfg.setdefault('player', {})
+    enemy = cfg.setdefault('enemy', {})
+    left_dir = _source_dir(arena)
+    right_dir = _enemy_source_dir(enemy) or left_dir
+    left = _resolve_side_battle(left_dir, player, '左栏')
+    right = _resolve_side_battle(right_dir, enemy, '右栏')
+    if left is None and right is None:
+        return False
+    if left is None or right is None:
+        raise ValueError('左右两栏都要选一场战斗；现在只填了一边')
+    if left['chosen'] == right['chosen']:
+        raise ValueError(
+            f'左右两栏选的是同一个国家 {_nation_text(left["chosen"])}；'
+            f'请给两栏选不同的一方')
+    if not (arena.get('save') or '').strip():
+        arena['save'] = left_dir.name
+    arena['own_nation'] = left['chosen']
+    arena['enemy_nation'] = right['chosen']
+    player['trn'] = left['trn_ref']
+    player['provinces'] = [left['province']]
+    player['timing'] = left['timing']
+    player['_battle_report_picks'] = [left['pick']]
+    # The right column may omit save/path ("same as left"); cross-save mode
+    # needs an explicit source anyway, so fill it from the resolved folder.
+    if not (enemy.get('save') or '').strip() \
+            and not (enemy.get('path') or '').strip():
+        if (arena.get('path') or '').strip():
+            enemy['path'] = str(right_dir)
+        else:
+            enemy['save'] = right_dir.name
+    enemy['trn'] = right['trn_ref']
+    enemy['provinces'] = [right['province']]
+    enemy['timing'] = right['timing']
+    enemy['nation'] = right['chosen']
+    enemy['_battle_report_picks'] = [right['pick']]
+    print(
+        f"left battle: {left['trn_path'].name} p{left['province']} "
+        f"report {left['index']} -> {_nation_text(left['chosen'])} "
+        f"({left['side']}, {left['timing']})")
+    print(
+        f"right battle: {right['trn_path'].name} p{right['province']} "
+        f"report {right['index']} -> {_nation_text(right['chosen'])} "
+        f"({right['side']}, {right['timing']})")
+    return True
+
+
 def _own_nation_error(cfg: dict) -> str | None:
     """Why ``arena.own_nation`` cannot be copied from this save, if it cannot.
 
@@ -1110,9 +1433,12 @@ def _own_nation_error(cfg: dict) -> str | None:
     nation by its unit records.
     """
     arena = cfg.get('arena') or {}
+    player = cfg.get('player') or cfg.get('source') or {}
     explicit = int(arena.get('own_nation') or 0)
     if not explicit:
         return None                      # 0 = autodetect from the save
+    if (player.get('trn') or '').strip():
+        return None                      # explicit turn file, not the base name
     nation = gamedata.nations().get(explicit)
     if nation is None:
         return None                      # mod nation: nothing to compare
@@ -1490,6 +1816,20 @@ def _select_enemy_nation(own: gamedata.Nation, seed: int,
     return random.Random(seed).choice(candidates)
 
 
+def _fixed_map_dir(map_name: str) -> Path:
+    """Runtime map folder, falling back to the bundled ``resources/maps``.
+
+    The exe copies bundled maps into ``%APPDATA%/Dominions6/maps`` on first
+    run, but an existing user copy is never overwritten.  Checking the bundle
+    too lets a newly added/renamed map be selected without a manual copy.
+    """
+    for root in (config.maps_dir(), config.RESOURCES_DIR / 'maps'):
+        folder = root / map_name
+        if (folder / f'{map_name}.map').is_file():
+            return folder
+    return config.maps_dir() / map_name
+
+
 def _copy_fixed_map(game: str, map_name: str) -> Path:
     """Stage the user supplied map under ``game``'s map folder.
 
@@ -1499,11 +1839,12 @@ def _copy_fixed_map(game: str, map_name: str) -> Path:
     ``#imagefile`` reference inside each ``.map`` is retargeted.  Nothing
     is generated and no province is rewritten: the map is used as authored.
     """
-    src = config.maps_dir() / map_name
+    src = _fixed_map_dir(map_name)
     if not (src / f'{map_name}.map').is_file():
         raise ValueError(
-            f'fixed map "{map_name}.map" not found in {src}; put the map folder '
-            f'under {config.maps_dir()} or set arena.map to its name'
+            f'fixed map "{map_name}.map" not found in {config.maps_dir()} '
+            f'or {config.RESOURCES_DIR / "maps"}; put the map folder there '
+            f'or set arena.map to its name'
         )
     dst = config.maps_dir() / game
     dst.mkdir(parents=True, exist_ok=True)
@@ -1911,11 +2252,12 @@ def _ensure_arena(game: str, era: int, player_nation: gamedata.Nation,
             'arena.map is empty: set it to the folder name of the fixed map '
             'you authored under the maps directory'
         )
-    source = config.maps_dir() / map_name / f'{map_name}.map'
+    source = _fixed_map_dir(map_name) / f'{map_name}.map'
     if not source.is_file():
         raise ValueError(
-            f'fixed map "{map_name}.map" not found in {source.parent}; put the '
-            f'map folder under {config.maps_dir()} or fix arena.map'
+            f'fixed map "{map_name}.map" not found in {config.maps_dir()} '
+            f'or {config.RESOURCES_DIR / "maps"}; put the map folder there '
+            f'or fix arena.map'
         )
     save = config.save_dir(game)
     staged = config.maps_dir() / game
@@ -2295,6 +2637,31 @@ def _report_details(raw: bytes, entries, side: str) -> tuple[list[int], list[dic
         # the visible records) from "every unit of that side died" (copy
         # nothing when the survivors are wanted).
         has_bcd = bool(rep['start'][side_nat] or rep['end'][side_nat])
+        # Some reports store the defender's start list as one sentinel type
+        # (aju p75: 258 x type 1, a Logrian Slinger, while the VCR holds 340
+        # Utgard units of 20+ types).  The VCR snapshot block is authoritative
+        # for who fought; when the BCD type is absent from it, rebuild the
+        # before-battle army from the snapshots instead of copying a bogus
+        # single-type stack.  "after" is never rebuilt: snapshots are the
+        # battle start, not the survivors.
+        snaps_for_side = _scan_vcr_snapshots(raw, rep['vcr'], rep['bcd'],
+                                             side_nat)
+        if army and phase == 'before' and len(army) == 1 and snaps_for_side:
+            only = next(iter(army))
+            if not any(s.get('type') == only
+                       for s in snaps_for_side.values()):
+                rebuilt: dict[int, int] = {}
+                for snap in snaps_for_side.values():
+                    unit_type = snap.get('type')
+                    if unit_type:
+                        rebuilt[unit_type] = rebuilt.get(unit_type, 0) + 1
+                if rebuilt:
+                    print(f'  NOTE: battle report {prov} [{_label(seq, rep)}]: '
+                          f'BCD start list for {_nation_text(side_nat)} is a '
+                          f'single type {only} that is absent from the VCR '
+                          f'snapshots; rebuilding {sum(rebuilt.values())} '
+                          f'unit(s) from the snapshots')
+                    army = rebuilt
         side_records = [r for r in trn_parse.unit_records(raw)
                         if r['province'] == prov and r['nation'] == side_nat]
         cmdr_table = rep['end_commanders' if phase == 'after'
@@ -2311,8 +2678,7 @@ def _report_details(raw: bytes, entries, side: str) -> tuple[list[int], list[dic
             # attacker-first in this save, so the old "defender-first" offset
             # grabbed the other side's commanders -- that is exactly why
             # Meliath (the attacker's commander) got no com at all.
-            side_uids = set(_scan_vcr_snapshots(raw, rep['vcr'], rep['bcd'],
-                                                side_nat))
+            side_uids = set(snaps_for_side)
             candidates = [c for c in _battle_com_candidates(raw, rep)
                           if c['uid'] in side_uids]
             if not candidates:
@@ -2593,7 +2959,8 @@ def _split_report_entries(picks: list[dict], own_nation: int
 
 
 def _pick_battle_reports(raw: bytes, provs,
-                         own_nation: int | None = None) -> list[dict]:
+                         own_nation: int | None = None,
+                         timing: str | None = None) -> list[dict]:
     """Interactively pick one battle report per configured province.
 
     Every battle report of a province listed in ``provinces`` /
@@ -2620,8 +2987,17 @@ def _pick_battle_reports(raw: bytes, provs,
     own nation the choice is refused and the second level is shown again.  The
     caller expands a ``'both'`` pick into its two concrete sides before
     ``_report_details`` (which only accepts attacker/defender).
+
+    ``timing`` is the config's per-side ``player.timing`` / ``enemy.timing``:
+    ``'before'`` or ``'after'``; an empty value means ``'before'``.  Timing is
+    never asked interactively.  The report and side choice stays interactive
+    because only the user knows which battle to replay.
     """
     picked: list[dict] = []
+    default_timing = (timing or 'before').strip().lower()
+    if default_timing not in ('before', 'after'):
+        raise ValueError(
+            f'timing must be "before" or "after", got {timing!r}')
 
     def _nat_name(nation: int) -> str:
         nat = gamedata.nations().get(nation)
@@ -2642,23 +3018,9 @@ def _pick_battle_reports(raw: bytes, provs,
             return None
 
     def _ask_timing(nation: int) -> str:
-        """Ask whether the copied army is the battle start or the survivors."""
-        while True:
-            print(f"you want to copy '{_nat_name(nation)}'")
-            print('0 copy units before battle')
-            print('1 copy units after battle')
-            line = _ask()
-            if line is None:
-                return 'before'
-            try:
-                n = int(line.strip())
-            except ValueError:
-                n = -1
-            if n == 0:
-                return 'before'
-            if n == 1:
-                return 'after'
-            print('input error')
+        """Default to before battle; never ask interactively."""
+        print(f"copying '{_nat_name(nation)}': {default_timing} battle")
+        return default_timing
 
     # Only the configured provinces are offered: their reports are the army
     # source the config asks for.  A report elsewhere in the .trn is ignored.
@@ -2956,7 +3318,8 @@ def _enemy_army(raw: bytes, enemy_cfg: dict,
     # recreation retries of main() do not ask again.  A province whose battle
     # report the user picked is not scout-copied as well.
     if '_battle_report_picks' not in enemy_cfg:
-        enemy_cfg['_battle_report_picks'] = _pick_battle_reports(raw, provs)
+        enemy_cfg['_battle_report_picks'] = _pick_battle_reports(
+            raw, provs, timing=(enemy_cfg.get('timing') or None))
     battle_pick_provs = {int(p['province'])
                          for p in enemy_cfg['_battle_report_picks']}
     overrides = {_unit_id(k): int(v)
@@ -3677,11 +4040,15 @@ def _repair_mount_pairs(raw: bytearray, base: int, stride: int, count: int,
 
 
 def build(cfg: dict, indepstr: int = 0) -> dict:
+    if not _apply_side_battles(cfg):
+        _apply_battle_selection(cfg)
     arena = cfg['arena']
-    # The test save is always named after the save it copies from
-    # (``<save>Arena``), so there is no second name to keep in sync and the
-    # arena can never drift from its source.
-    game = f"{arena['save']}Arena"
+    # The test save is named after the save it copies from (``<save>Arena``)
+    # unless ``arena.name`` overrides it.  The override is what makes two
+    # matches from one source save possible: both keep the same source and
+    # only the output name differs, so neither build overwrites the other.
+    custom_name = (arena.get('name') or '').strip()
+    game = custom_name or f"{arena['save']}Arena"
     # Arena creation and hosting run the real engine, so the config can name
     # the install (``game_dir``, a Dominions 6 folder or the exe) instead of
     # requiring the DOM6_DIR environment variable.
@@ -3694,14 +4061,53 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     ITEM_MAX_ID = _item_max_from_mods(mods)
 
     save_dir = _source_dir(arena)
+    # Cross-save build: the enemy army is read from a second save, the
+    # player's from ``save_dir``.  No value keeps the single-save behaviour.
+    enemy_dir = _enemy_source_dir(enemy_cfg)
+    if custom_name:
+        bad = set('<>:"/\\|?*')
+        if bad & set(custom_name) or custom_name in ('.', '..'):
+            raise ValueError(
+                f'arena.name {custom_name!r} contains a character that cannot '
+                'be part of a save folder name')
+        sources = {save_dir.name}
+        if enemy_dir is not None:
+            sources.add(enemy_dir.name)
+        if custom_name in sources:
+            # _ensure_arena deletes <arena.name> before recreating it.
+            raise ValueError(
+                f'arena.name {custom_name!r} is a source save folder; choose '
+                'another name so the build does not delete the source')
+    if enemy_dir is None and (enemy_cfg.get('trn') or '').strip():
+        raise ValueError(
+            'enemy.trn is set but enemy.save/enemy.path is empty and the .trn '
+            'name has no folder part; set enemy.save (or enemy.path), or give '
+            'an absolute .trn path / "<save>/<file>.trn"')
     # Province ids are bounded by the source map, not by a guess: a 300
     # province cut hides every unit of a big map (sanguosha.map, 841
     # provinces, army at 556) while no bound at all lets the byte-step scan
-    # pick up garbage.  Must happen before any .trn/.2h is read.
-    trn_parse.set_map_provinces(trn_parse.map_provinces(save_dir))
+    # pick up garbage.  Must happen before any .trn/.2h is read.  A
+    # cross-save build reads two maps, so the bound is the union of both:
+    # every real id of either save stays below it, and the wider range only
+    # changes what the scan *accepts* -- every copied record is still
+    # filtered by the configured provinces and nation.
+    province_map = trn_parse.map_provinces(save_dir)
+    if enemy_dir is not None and enemy_dir != save_dir:
+        enemy_map = trn_parse.map_provinces(enemy_dir)
+        # A save with no .map staged next to it gives no ids at all; then the
+        # scan keeps its default bound instead of the other save's (possibly
+        # smaller) one.
+        province_map = (province_map | enemy_map
+                        if province_map and enemy_map else set())
+    trn_parse.set_map_provinces(province_map)
     # The source nation is arena.own_nation (0 = autodetect from the save);
     # its id selects the nation's own files via file_name_base.
     explicit = int(arena.get('own_nation') or 0)
+    if (player_cfg.get('trn') or '').strip() and not explicit:
+        raise ValueError(
+            'player.trn is set but arena.own_nation is empty; the .trn file '
+            'name says which player wrote it, not which nation to copy -- '
+            'set arena.own_nation to the id inside it')
     source_nation = explicit or _detect_nation(save_dir, player_cfg)
     own_nation = _detect_own_nation(game, explicit, source_nation)
     print(f'source {save_dir.name}: nation {source_nation} '
@@ -3713,12 +4119,29 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # The current-garrison check waits until the battle-report picks are known:
     # a province whose army is already gone only exists in its report, and the
     # report is a valid source on its own (see province_copy below).
-    trn_path, trn_raw = _player_trn(save_dir, source_nation)
+    player_saved_trn = _explicit_trn(player_cfg, save_dir)
+    if player_saved_trn is not None:
+        if not player_saved_trn.is_file():
+            raise FileNotFoundError(
+                f'player.trn not found: {player_saved_trn}')
+        trn_path = player_saved_trn
+        trn_raw = player_saved_trn.read_bytes()
+        own_base = (gamedata.nations()[source_nation].file_name_base
+                    if source_nation in gamedata.nations() else None)
+        print(f'player source {save_dir.name}: {trn_path.name} '
+              f'(player.trn)')
+        if own_base and trn_path.stem != own_base:
+            print(f'  NOTE: {trn_path.name} is not {own_base}.trn; the .2h '
+                  f'orders are not read')
+            h2_raw = None
+        else:
+            h2_path = trn_path.with_suffix('.2h')
+            h2_raw = h2_path.read_bytes() if h2_path.exists() else None
+    else:
+        trn_path, trn_raw = _player_trn(save_dir, source_nation)
+        h2_path = trn_path.with_suffix('.2h')
+        h2_raw = h2_path.read_bytes() if h2_path.exists() else None
     src_raw = trn_raw
-    # The player's orders file: fresher com records (battle scripts), and
-    # the proof of which commanders are alive this turn.
-    h2_path = trn_path.with_suffix('.2h')
-    h2_raw = h2_path.read_bytes() if h2_path.exists() else None
 
     # Battle reports are picked interactively ONCE per province, over the
     # union of both province lists: a province listed by both sides must not
@@ -3733,12 +4156,18 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                                     + list(enemy_provs)]))
     picks = player_cfg.get('_battle_report_picks')
     if picks is None:
-        picks = _pick_battle_reports(trn_raw, all_provs,
-                                     own_nation=source_nation)
+        # A cross-save build offers only the player's provinces here: save A
+        # holds the player's own view, and the enemy's reports are asked from
+        # save B once its nation is known (see the enemy nation block).
+        picks = _pick_battle_reports(
+            trn_raw, provinces if enemy_dir is not None else all_provs,
+            own_nation=source_nation,
+            timing=(player_cfg.get('timing') or None))
         player_cfg['_battle_report_picks'] = picks
     (player_report_entries, enemy_report_entries,
      player_report_provs) = _split_report_entries(picks, source_nation)
-    enemy_cfg['_battle_report_picks'] = enemy_report_entries
+    if enemy_dir is None:
+        enemy_cfg['_battle_report_picks'] = enemy_report_entries
     province_copy = [p for p in provinces if p not in player_report_provs]
 
     # The .trn is the authoritative view of the player's army.  Copy exactly
@@ -3804,9 +4233,6 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # known, so the pretender itself is not duplicated as a soldier.
 
     # ---- enemy nation ----------------------------------------------------
-    enemy_nation = _select_enemy_nation(
-        gamedata.nations()[own_nation], arena.get('seed', 0),
-        int(arena.get('enemy_nation') or 0))
     # The arena era follows the player's own nation: the source save fixes
     # which era the player's units and designs come from, and an enemy from
     # another era cannot share a game (its nation id is era-specific).
@@ -3815,14 +4241,104 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # every nation, early/middle/late, into the Middle Age, so an early
     # nation like Marverni only exists there).
     era = int(arena.get('era') or player_nat.era)
+    if enemy_dir is not None:
+        # Cross-save: the enemy nation is whichever nation the second save
+        # belongs to.  enemy.nation names it explicitly; otherwise the save's
+        # lastnation / its .trn file names decide (a hotseat save with two
+        # .trn files must set enemy.nation).
+        wanted = int(enemy_cfg.get('nation') or 0)
+        if wanted == 0 and (enemy_cfg.get('trn') or '').strip():
+            # The explicit .trn names its owner, not the enemy inside it:
+            # mario's late_pythium.trn would auto-detect Pythium, not R'lyeh.
+            raise ValueError(
+                'enemy.trn is set but enemy.nation is empty; the .trn file '
+                'name says which player wrote it, not which nation to copy '
+                '-- set enemy.nation to the id inside it')
+        try:
+            enemy_id = wanted or _detect_nation(enemy_dir, enemy_cfg)
+        except ValueError as exc:
+            raise ValueError(f'{exc}; set enemy.nation in the config')
+        enemy_nation = gamedata.nations().get(enemy_id)
+        if enemy_nation is None:
+            raise ValueError(f'unknown enemy nation id {enemy_id}')
+        if not wanted and arena.get('enemy_nation'):
+            print(f'  NOTE: arena.enemy_nation '
+                  f'{int(arena["enemy_nation"])} is ignored in a cross-save '
+                  f'build; set enemy.nation to choose a nation of '
+                  f'{enemy_dir.name} explicitly')
+        if enemy_nation.era != era:
+            print(f'  NOTE: enemy nation {enemy_nation.name} is era '
+                  f'{enemy_nation.era}, arena era is {era}; its units and '
+                  f'design are copied as-is')
+    else:
+        enemy_nation = _select_enemy_nation(
+            player_nat, arena.get('seed', 0),
+            int(arena.get('enemy_nation') or 0))
     print(f'enemy nation: {enemy_nation.name} ({enemy_nation.id}), '
           f'arena era {era} (player {player_nat.name})')
+
+    # The .trn/.2h the enemy army is read from: the player's own save in a
+    # single-save build, the second save in a cross-save build.
+    if enemy_dir is not None:
+        explicit_trn = _explicit_trn(enemy_cfg, enemy_dir)
+        if explicit_trn is not None:
+            # The enemy nation has no turn file of its own (an AI nation);
+            # read the army from whichever player's .trn saw it.
+            if not explicit_trn.is_file():
+                raise FileNotFoundError(
+                    f'enemy.trn not found: {explicit_trn}')
+            enemy_trn_path = explicit_trn
+            enemy_trn_raw = explicit_trn.read_bytes()
+            own_base = (gamedata.nations()[enemy_nation.id].file_name_base
+                        if enemy_nation.id in gamedata.nations() else None)
+            print(f'enemy source {enemy_dir.name}: {enemy_trn_path.name} '
+                  f'(enemy.trn)')
+            if own_base and enemy_trn_path.stem != own_base:
+                # The .2h beside another nation's .trn holds *its* orders, not
+                # the enemy's.  Using it could attach the wrong squads; the
+                # .trn records remain the authoritative fallback.
+                print(f'  NOTE: {enemy_trn_path.name} is not '
+                      f'{own_base}.trn; the .2h orders are not read')
+                enemy_h2_raw = None
+            else:
+                enemy_h2_path = enemy_trn_path.with_suffix('.2h')
+                enemy_h2_raw = (enemy_h2_path.read_bytes()
+                                if enemy_h2_path.exists() else None)
+            if not any(r['nation'] == enemy_nation.id
+                       for r in trn_parse.current_unit_records(enemy_trn_raw)):
+                print(f'  NOTE: {enemy_trn_path.name} lists no unit of '
+                      f'nation {enemy_nation.id}; only its battle reports '
+                      f'can supply the army')
+        else:
+            enemy_trn_path, enemy_trn_raw = _player_trn(
+                enemy_dir, enemy_nation.id)
+            enemy_h2_path = enemy_trn_path.with_suffix('.2h')
+            enemy_h2_raw = (enemy_h2_path.read_bytes()
+                            if enemy_h2_path.exists() else None)
+            print(f'enemy source {enemy_dir.name}: {enemy_trn_path.name}')
+        if '_battle_report_picks' not in enemy_cfg:
+            # Only this save's reports are offered, and only the picks that
+            # belong to the enemy nation can be copied (the other side of such
+            # a battle is a third nation, not the arena player).
+            epicks = _pick_battle_reports(
+                enemy_trn_raw, enemy_provs,
+                timing=(enemy_cfg.get('timing') or None))
+            kept, dropped, _ = _split_report_entries(epicks, enemy_nation.id)
+            if dropped:
+                print(f'  NOTE: {len(dropped)} battle report pick(s) of '
+                      f'{enemy_dir.name} are not nation {enemy_nation.id} and '
+                      f'are ignored')
+            enemy_cfg['_battle_report_picks'] = kept
+    else:
+        enemy_trn_raw = trn_raw
+        enemy_h2_raw = h2_raw
+    enemy_raw = enemy_trn_raw
 
     enemy_report_records: list[dict] = []
     enemy_extra_specs = _custom_unit_specs(enemy_cfg.get('extra_units'))
     enemy_extra_start_at: list[int] = []
     enemy_comp, enemy_report_cmdrs, enemy_scout_god = _enemy_army(
-        trn_raw, enemy_cfg, enemy_report_records,
+        enemy_raw, enemy_cfg, enemy_report_records,
         enemy_extra_specs, enemy_extra_start_at, enemy_nation.id)
     enemy_extra_start = (enemy_extra_start_at[0]
                          if enemy_extra_start_at else len(enemy_comp))
@@ -3848,7 +4364,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     arena_uid_nation = _uid_nation_map(bytes(raw))
 
     # ---- transplant the player's pretender; give the enemy its bless -----
-    enemy_rec = _design_for_or_none(src_raw, enemy_nation.id)
+    enemy_rec = _design_for_or_none(enemy_raw, enemy_nation.id)
     if enemy_rec and not all(v < BLESS_COUNT for v in enemy_rec['vals']):
         # Some saves store an extra array before the pretender name, which the
         # record walk cannot tell apart from the bless array; such a record
@@ -3889,7 +4405,13 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
     # spliced into the arena's own record by _with_design.
     patch_design: dict[int, bytes] = {}
     if enemy_rec and (enemy_rec['extras'] or enemy_rec['vals']):
-        patch_design[enemy_nation.id] = src_raw[enemy_rec['pos']:enemy_rec['end']]
+        patch_design[enemy_nation.id] = enemy_raw[enemy_rec['pos']:enemy_rec['end']]
+    # Nation -> the save its transplanted pretender is read from: the player
+    # from save A, a cross-save enemy from save B.  The god's blurb, com
+    # record and path vector are looked up in that file.
+    pretender_raw: dict[int, bytes] = {own_nation: src_raw}
+    if enemy_dir is not None:
+        pretender_raw[enemy_nation.id] = enemy_raw
 
     def _transplant(buf: bytearray,
                     uid_nation: dict[int, int] | None = None) -> bytearray:
@@ -3921,7 +4443,8 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
             old_name = old[arena_nation][0]
             if not old_name or old_name == god_name:
                 continue
-            src_slots = _god_slots(src_raw, god_name)
+            nation_raw = pretender_raw.get(arena_nation, src_raw)
+            src_slots = _god_slots(nation_raw, god_name)
             if 'blurb' not in src_slots or 'name_record' not in src_slots:
                 # The source save cannot see this nation's pretender
                 # commander (an enemy god seen only through scouting): only
@@ -3929,7 +4452,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
                 # commander record to copy.  The design array swap below
                 # still brings in the name, scales and bless.
                 continue
-            out = _copy_pretender(out, src_raw, old_name, god_name,
+            out = _copy_pretender(out, nation_raw, old_name, god_name,
                                   nation=arena_nation, uid_nation=uid_nation)
         array_start, array_end, records = _design_array(bytes(out))
         new_array = bytearray()
@@ -3954,7 +4477,8 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
             unit_table[0], unit_table[0] + unit_table[1] * unit_table[2])
         for arena_nation, god_name in names:
             old_vec = old[arena_nation][1]
-            new_vec = _path_vector(src_raw, god_name)
+            new_vec = _path_vector(pretender_raw.get(arena_nation, src_raw),
+                                   god_name)
             # A source save that only has the nation's design record (an AI
             # nation) carries no blurb, so its path vector is unknown; keep
             # the old one instead of zeroing it.  An all-zero old vector is
@@ -4187,12 +4711,28 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
          if d and d['type'] in gamedata.pretender_chassis()), None)
     enemy_god_com: dict | None = None
     reported_god = None            # scout report sighting
+    # Cross-save: the enemy's own .trn/.2h knows its pretender chassis, so a
+    # god standing outside the copied provinces is still found by name.
+    enemy_save_god: int | None = None
+    if enemy_dir is not None and enemy_rec and enemy_rec['god']:
+        enemy_chassis = gamedata.pretenders().get(enemy_nation.id, set())
+        enemy_save_god = (
+            (trn_parse.pretender_type(enemy_h2_raw, enemy_rec['god'],
+                                      chassis=enemy_chassis)
+             if enemy_h2_raw else None)
+            or trn_parse.pretender_type(enemy_raw, enemy_rec['god'],
+                                        chassis=enemy_chassis))
     if not enemy_pretender_id and enemy_report_god is not None:
         enemy_pretender_id = enemy_report_god['type']
         enemy_god_com = enemy_report_god.get('com')
     elif not enemy_pretender_id and enemy_scout_god:
         reported_god = int(enemy_scout_god['id'])
         enemy_pretender_id = reported_god
+    elif not enemy_pretender_id and enemy_save_god is not None:
+        enemy_pretender_id = enemy_save_god
+        _god_unit = gamedata.units().get(enemy_save_god)
+        print(f'  enemy pretender chassis from its own save: '
+              f'{enemy_save_god} ({_god_unit.name if _god_unit else "?"})')
     if enemy_pretender_id:
         enemy_god_type = int(enemy_pretender_id)
         unit = gamedata.units().get(enemy_god_type)
@@ -4226,7 +4766,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         # Full design swap when source save exposes this nation's design and
         # the user did NOT provide explicit magic_paths (use native paths).
         if enemy_rec and not enemy_paths_from_config:
-            swap[enemy_nation.id] = src_raw[enemy_rec['pos']:enemy_rec['end']]
+            swap[enemy_nation.id] = enemy_raw[enemy_rec['pos']:enemy_rec['end']]
             patch_design.pop(enemy_nation.id, None)
             names.append((enemy_nation.id, enemy_rec['god']))
             print(f'  enemy.pretender chassis {label}; '
@@ -4521,7 +5061,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         1 for r in enemy_report_records
         if r['comp_index'] != enemy_god_index
         and (r.get('com') is not None
-             or _checked_trn_com(trn_raw, r['uid']) is not None))
+             or _checked_trn_com(enemy_raw, r['uid']) is not None))
     scrubbed = _scrub_commanders(
         raw, base, stride, count, touched, keep,
         limit=_design_array(bytes(raw))[0],
@@ -4913,7 +5453,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         for pick in enemy_cfg.get('_battle_report_picks') or []:
             prov = int(pick['province'])
             side = pick['copy']
-            rep = [r for r in trn_parse.battle_reports(trn_raw, prov)
+            rep = [r for r in trn_parse.battle_reports(enemy_raw, prov)
                    if (side == 'attacker' and r['attacker'] == pick.get('attacker'))
                    or (side == 'defender' and r['defender'] == pick.get('defender'))]
             if not rep:
@@ -4923,7 +5463,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
             else:
                 rep = rep[0]
             side_nat = rep[side]
-            snaps = _scan_vcr_snapshots(trn_raw, rep['vcr'], rep['bcd'],
+            snaps = _scan_vcr_snapshots(enemy_raw, rep['vcr'], rep['bcd'],
                                         side_nat)
             for uid, info in snaps.items():
                 if info['squad'] != 0xFFFFFFFF:
@@ -4933,7 +5473,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
         for r in enemy_report_records:
             sq = None
             if r['pos'] is not None:
-                sq = struct.unpack_from('<I', trn_raw, r['pos'] + 32)[0]
+                sq = struct.unpack_from('<I', enemy_raw, r['pos'] + 32)[0]
             if sq is None and r.get('uid') in vcr_sq:
                 sq = vcr_sq[r['uid']]
             if sq is not None and sq != 0xFFFFFFFF:
@@ -4950,7 +5490,7 @@ def build(cfg: dict, indepstr: int = 0) -> dict:
             auid = report_uid.get(r['uid'])
             if auid is None:
                 continue
-            com = r.get('com') or _checked_trn_com(trn_raw, r['uid'])
+            com = r.get('com') or _checked_trn_com(enemy_raw, r['uid'])
             if com is None:
                 continue
             com_tail = com.get('tail') or b''
