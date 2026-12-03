@@ -107,9 +107,7 @@ def main() -> int:
               f"{'console' if console else 'windowed'})")
     # The config lives next to the exe so it survives rebuilds and is edited
     # by hand or by the GUI; the copy inside the exe is only a template.
-    config = ROOT / "dist" / "arena_config.json"
-    write_config(config)
-    print(f"config {config}")
+    write_config(ROOT / "dist" / "arena_config.json")
     if deploy:
         return deploy_beside_game()
     return 0
@@ -136,30 +134,32 @@ def deploy_beside_game() -> int:
         target_exe = game / f"{name}.exe"
         shutil.copyfile(ROOT / "dist" / f"{name}.exe", target_exe)
         print(f"deployed {target_exe}")
-    target_cfg = game / "arena_config.json"
-    write_config(target_cfg, bare=True)
-    print(f"deployed {target_cfg} (no game_dir: auto-detected)")
+    write_config(game / "arena_config.json", bare=True)
     return 0
 
 
 def write_config(target: Path, bare: bool = False) -> None:
-    """Copy the project config and retarget ``game_dir`` at this layout.
+    """Initialize a missing config and retarget ``game_dir`` at this layout.
 
     The project config says ``../Dominions6.exe`` because the checkout sits
     inside the install; ``dist/`` is one level deeper, so the same relative
     path would miss.  ``bare`` drops the key entirely for a config that sits
     beside ``dominions6.exe``, where auto-detection is exact.
     """
-    shutil.copyfile(ROOT / "arena_config.json", target)
+    if target.is_file():
+        print(f"keeping existing config {target}")
+        return
     game = game_folder()
-    cfg = json.loads(target.read_text(encoding="utf-8"))
+    cfg = json.loads((ROOT / "arena_config.json").read_text(encoding="utf-8"))
     if bare or game is None:
         cfg.pop("game_dir", None)
     else:
         rel = os.path.relpath(game / "dominions6.exe", target.parent)
         cfg["game_dir"] = rel.replace(os.sep, "/")
-    target.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
-                      encoding="utf-8")
+    with target.open("x", encoding="utf-8") as stream:
+        json.dump(cfg, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+    print(f"created config {target}")
 
 
 if __name__ == "__main__":
